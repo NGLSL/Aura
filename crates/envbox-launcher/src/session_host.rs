@@ -657,41 +657,26 @@ pub fn run(name: &str, parent_pid: u32) -> Result<(), SessionError> {
     // Job accounting includes children even when the root already exited.
     // Package activation may not permit Job assignment; the authenticated
     // registry supplies generation-bound membership for that fallback.
+    let registry = session.broker.as_ref().map(|broker| broker.table());
+    let profile_id = session.instance.profile_id.to_string();
+    let mut last_sweep = Instant::now();
     loop {
         let job_active = session.job.as_ref().is_some_and(|job| {
             job.active_process_count()
                 .map(|count| count != 0)
                 .unwrap_or(true)
         });
-        let members = session.broker.as_ref().map(|broker| {
-            broker
-                .table()
-                .lock()
-                .ok()
-                .map(|table| table.live_members(&session.instance.profile_id.to_string()))
-        });
-        // Unknown tracking state cannot prove that no targets remain.
-        let registry_unknown = matches!(members, Some(None));
-        let members = members.flatten().unwrap_or_default();
-        let member_active = members.into_iter().any(|(pid, generation)| {
-            unsafe {
-                OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                    false,
-                    pid,
-                )
-            }
-            .ok()
-            .map(SafeHandle)
-            .is_some_and(|process| {
-                crate::ipc_server::process_creation_time(pid) == Some(generation)
-                    && (unsafe { WaitForSingleObject(process.0, 0) }) == WAIT_TIMEOUT
-            })
-        });
+        let sweep = last_sweep.elapsed() >= Duration::from_secs(10);
+        let member_active = registry
+            .as_ref()
+            .is_some_and(|registry| has_active_members(registry, &profile_id, sweep));
+        if sweep {
+            last_sweep = Instant::now();
+        }
         let root_active = session
             .process_handle()
             .is_some_and(|process| unsafe { WaitForSingleObject(process, 0) == WAIT_TIMEOUT });
-        if !job_active && !member_active && !root_active && !registry_unknown {
+        if !job_active && !member_active && !root_active {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -701,6 +686,58 @@ pub fn run(name: &str, parent_pid: u32) -> Result<(), SessionError> {
         broker.stop();
     }
     Ok(())
+}
+
+// Short-lived children often exit without sending PROCESS_EXITED. Usually
+// stop at the first live member, periodically check the rest outside the lock.
+fn has_active_members(registry: &crate::SharedTable, profile_id: &str, sweep: bool) -> bool {
+    let members = match registry.lock() {
+        Ok(table) => table.live_members(profile_id),
+        Err(_) => return true, // Unknown registry state cannot prove exit.
+    };
+    let mut active = false;
+    let mut exited = Vec::new();
+    for (pid, generation) in members {
+        match member_is_active(pid, generation) {
+            Some(true) if !sweep => return true,
+            Some(true) => active = true,
+            Some(false) if sweep => exited.push((pid, generation)),
+            _ => {}
+        }
+    }
+    if !exited.is_empty() {
+        let Ok(mut table) = registry.lock() else {
+            return true;
+        };
+        for (pid, generation) in exited {
+            table.retire_exited_child(pid, generation);
+        }
+    }
+    active
+}
+
+// Access failures are not evidence of exit. Only retire a missing PID,
+// a different generation or a signalled process.
+fn member_is_active(pid: u32, generation: u64) -> Option<bool> {
+    let process = match unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    } {
+        Ok(handle) => SafeHandle(handle),
+        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Some(false),
+        Err(_) => return None,
+    };
+    if crate::ipc_server::process_creation_time(pid)? != generation {
+        return Some(false);
+    }
+    match unsafe { WaitForSingleObject(process.0, 0) } {
+        WAIT_TIMEOUT => Some(true),
+        WAIT_OBJECT_0 => Some(false),
+        _ => None,
+    }
 }
 
 struct ConsoleAttachment(bool);
@@ -776,6 +813,28 @@ fn install_ctrlc_handler() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_retires_child_without_exit_notification_and_keeps_live_root() {
+        let root = std::process::id();
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let mut table = crate::SessionTable::new();
+        table.bind_pid(root, "p");
+        table.handle(&crate::IpcMessage::ProcessCreated {
+            pid: root,
+            child_pid: child.id(),
+            image: "cmd.exe".into(),
+        });
+        assert_eq!(table.live_members("p").len(), 2);
+        let registry = std::sync::Arc::new(std::sync::Mutex::new(table));
+        assert!(child.wait().unwrap().success());
+        assert!(has_active_members(&registry, "p", true));
+        assert_eq!(registry.lock().unwrap().live_pids("p"), [root]);
+    }
+
     #[test]
     fn startup_frames_and_protocol_are_bounded() {
         assert!(frame_size(0).is_err());

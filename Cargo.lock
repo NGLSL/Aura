@@ -615,7 +615,7 @@ checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 
 [[package]]
 name = "envbox-app"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "envbox-core",
  "envbox-launcher",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "envbox-broker"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "envbox-core",
  "envbox-launcher",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "envbox-browser-probe"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "envbox-core",
  "serde",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "envbox-cli"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "envbox-core",
  "envbox-launcher",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "envbox-core"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "serde",
  "serde_json",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "envbox-dns-doh"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "bytes",
  "futures-util",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "envbox-dns-doh-fixture"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "envbox-dns-doh",
  "http",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "envbox-launcher"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "envbox-core",
  "serde",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "envbox-policy-service"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "envbox-core",
  "envbox-launcher",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "envbox-probe"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "serde_json",
  "windows",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "envbox-storage"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "envbox-core",
  "serde",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "envbox-supervisor"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "envbox-core",
  "envbox-launcher",
@@ -771,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "envbox-suspended-helper"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "windows",
 ]

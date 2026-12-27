@@ -4,7 +4,15 @@ use super::wire::{
     IpcError, IpcMessage, RuntimeIdentity, IPC_MAX_LINE_BYTES, RUNTIME_IDENTITY_PROTOCOL,
 };
 use envbox_core::EnvironmentProfile;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+const EVENT_HISTORY_LIMIT: usize = 256;
+
+#[derive(PartialEq, Eq)]
+enum StartupGate {
+    Ready,
+    Released,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObservedRuntimeIdentity {
@@ -31,18 +39,27 @@ pub struct SessionTable {
     exited_root_identities: HashMap<(u32, u64), ObservedRuntimeIdentity>,
     reconnect_challenges: HashMap<u32, String>,
     reconfirmed: HashMap<u32, u64>,
+    // Like identities, these belong to the bound generation and retire with it.
+    startup_gates: HashMap<u32, StartupGate>,
     /// pid → parent pid (session membership / Process Tracker)
     parents: HashMap<u32, u32>,
     /// live pids per profile_id
     live: HashMap<String, HashSet<u32>>,
     instance_id: String,
-    /// lifecycle notices (best-effort log for broker observability)
-    pub events: Vec<IpcMessage>,
+    /// Recent lifecycle notices for diagnostics only, oldest first.
+    pub events: VecDeque<IpcMessage>,
 }
 
 impl SessionTable {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn record_event(&mut self, msg: &IpcMessage) {
+        if self.events.len() == EVENT_HISTORY_LIMIT {
+            self.events.pop_front();
+        }
+        self.events.push_back(msg.clone());
     }
 
     pub fn set_instance_id(&mut self, id: &str) {
@@ -335,12 +352,8 @@ impl SessionTable {
     /// The client acknowledged receiving release outside loader lock. This
     /// proves an EXE entry gate only, not imported-DLL/TLS initialization.
     pub fn startup_gate_released(&self, pid: u32) -> bool {
-        self.runtime_identity(pid).is_some_and(|observed| {
-            self.events.iter().any(|event| {
-                matches!(event, IpcMessage::StartupGateReleased { pid: p, creation_time }
-                if *p == pid && *creation_time == observed.identity.creation_time)
-            })
-        })
+        self.startup_gates.get(&pid) == Some(&StartupGate::Released)
+            && self.runtime_identity(pid).is_some()
     }
 
     pub(crate) fn handle_client(
@@ -485,9 +498,8 @@ impl SessionTable {
                 }
                 self.parents.insert(*child_pid, client.pid);
                 self.expected_runtimes.insert(*child_pid, expected);
-                self.runtime_bundles.insert(*child_pid, bundle);
-                if !self.events.contains(msg) {
-                    self.events.push(msg.clone());
+                if self.runtime_bundles.insert(*child_pid, bundle).is_none() {
+                    self.record_event(msg);
                 }
                 Some(IpcMessage::ChildBound {
                     pid: *child_pid,
@@ -498,7 +510,8 @@ impl SessionTable {
                 if *creation_time != client.creation_time || self.validate_runtime(*pid).is_err() {
                     return denied("startup_gate_identity_or_capability_mismatch");
                 }
-                self.events.push(msg.clone());
+                self.startup_gates.entry(*pid).or_insert(StartupGate::Ready);
+                self.record_event(msg);
                 Some(IpcMessage::StartupRelease {
                     pid: *pid,
                     creation_time: *creation_time,
@@ -507,15 +520,12 @@ impl SessionTable {
             IpcMessage::StartupGateReleased { pid, creation_time } => {
                 if *creation_time != client.creation_time
                     || self.validate_runtime(*pid).is_err()
-                    || !self.events.iter().any(|event| {
-                        matches!(event,
-                        IpcMessage::StartupGateReady { pid: p, creation_time: c }
-                        if p == pid && c == creation_time)
-                    })
+                    || !self.startup_gates.contains_key(pid)
                 {
                     return denied("startup_gate_release_without_approval");
                 }
-                self.events.push(msg.clone());
+                self.startup_gates.insert(*pid, StartupGate::Released);
+                self.record_event(msg);
                 Some(IpcMessage::StartupGateConfirmed {
                     pid: *pid,
                     creation_time: *creation_time,
@@ -545,7 +555,7 @@ impl SessionTable {
                 if !instance_id.is_empty() && instance_id != expected {
                     return denied("instance_hint_mismatch");
                 }
-                self.events.push(msg.clone());
+                self.record_event(msg);
                 None
             }
             IpcMessage::ProcessCreated { child_pid, .. } => {
@@ -588,7 +598,7 @@ impl SessionTable {
                     return denied("reconnect_challenge_mismatch");
                 }
                 self.reconfirmed.insert(*pid, *creation_time);
-                self.events.push(msg.clone());
+                self.record_event(msg);
                 Some(IpcMessage::RuntimeReconnected {
                     pid: *pid,
                     creation_time: *creation_time,
@@ -647,7 +657,7 @@ impl SessionTable {
                         config_sha256,
                     },
                 );
-                self.events.push(msg.clone());
+                self.record_event(msg);
                 if matches!(msg, IpcMessage::RuntimeReconnect(_)) {
                     if self.validate_runtime(client.pid).is_err() {
                         self.identities.remove(&client.pid);
@@ -678,6 +688,15 @@ impl SessionTable {
         }
     }
 
+    /// The host checks liveness outside the lock. A new generation may have
+    /// registered in the meantime, and roots have separate exit handling.
+    #[cfg(windows)]
+    pub(crate) fn retire_exited_child(&mut self, pid: u32, generation: u64) {
+        if self.parents.contains_key(&pid) && self.generations.get(&pid) == Some(&generation) {
+            self.retire_pid(pid);
+        }
+    }
+
     fn retire_pid(&mut self, pid: u32) {
         if let Some(key) = self.bindings.get(&pid) {
             if let Some(set) = self.live.get_mut(key) {
@@ -695,6 +714,7 @@ impl SessionTable {
         self.identities.remove(&pid);
         self.reconnect_challenges.remove(&pid);
         self.reconfirmed.remove(&pid);
+        self.startup_gates.remove(&pid);
         self.expected_runtimes.remove(&pid);
         self.runtime_bundles.remove(&pid);
         self.parents.remove(&pid);
@@ -703,7 +723,7 @@ impl SessionTable {
     pub fn handle(&mut self, msg: &IpcMessage) -> Option<IpcMessage> {
         match msg {
             IpcMessage::Hello { .. } => {
-                self.events.push(msg.clone());
+                self.record_event(msg);
                 None
             }
             IpcMessage::GetProfile { pid, profile_id } => {
@@ -777,19 +797,59 @@ impl SessionTable {
                 if let Some(p) = self.bindings.get(pid).cloned() {
                     self.bind_pid(*child_pid, &p);
                 }
-                self.events.push(msg.clone());
+                self.record_event(msg);
                 None
             }
             IpcMessage::ProcessExited { pid, .. } => {
                 self.retire_pid(*pid);
-                self.events.push(msg.clone());
+                self.record_event(msg);
                 None
             }
             IpcMessage::RuntimeReady { .. } | IpcMessage::HookError { .. } => {
-                self.events.push(msg.clone());
+                self.record_event(msg);
                 None
             }
             _ => None,
         }
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn gate_approval_survives_event_eviction_but_not_child_retirement() {
+    let pid = std::process::id();
+    let creation_time = crate::ipc_server::process_creation_time(pid).unwrap();
+    let client = crate::ipc_server::AuthenticatedProcess { pid, creation_time };
+    let mut table = SessionTable::new();
+    table.bind_pid(pid, "p");
+    table.parents.insert(pid, 1);
+    table
+        .identities
+        .insert(pid, super::tests::observed_runtime(pid, creation_time, 4));
+    let ready = IpcMessage::StartupGateReady { pid, creation_time };
+    let released = IpcMessage::StartupGateReleased { pid, creation_time };
+    assert!(matches!(
+        table.handle_client(&client, &released),
+        Some(IpcMessage::Other { .. })
+    ));
+    assert!(matches!(
+        table.handle_client(&client, &ready),
+        Some(IpcMessage::StartupRelease { .. })
+    ));
+    for _ in 0..EVENT_HISTORY_LIMIT {
+        table.handle(&IpcMessage::RuntimeReady { pid });
+    }
+    assert!(!table.startup_gate_released(pid));
+    assert!(matches!(
+        table.handle_client(&client, &released),
+        Some(IpcMessage::StartupGateConfirmed { .. })
+    ));
+    for _ in 0..EVENT_HISTORY_LIMIT {
+        table.handle(&IpcMessage::RuntimeReady { pid });
+    }
+    table.retire_exited_child(pid, creation_time - 1);
+    assert!(table.startup_gate_released(pid));
+    table.retire_exited_child(pid, creation_time);
+    assert!(!table.startup_gates.contains_key(&pid));
+    assert!(table.profile_of(pid).is_none());
 }

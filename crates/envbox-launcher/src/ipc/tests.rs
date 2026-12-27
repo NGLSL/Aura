@@ -126,12 +126,15 @@ fn profile_message_round_trip() {
     assert_eq!(decoded.browser.webrtc, profile.browser.webrtc);
 }
 
-#[test]
-fn runtime_without_with_token_boundary_cannot_be_accepted() {
-    let mut observed = ObservedRuntimeIdentity {
+pub(super) fn observed_runtime(
+    pid: u32,
+    creation_time: u64,
+    process_hooks: u32,
+) -> ObservedRuntimeIdentity {
+    ObservedRuntimeIdentity {
         identity: RuntimeIdentity {
-            pid: 1,
-            creation_time: 1,
+            pid,
+            creation_time,
             protocol: RUNTIME_IDENTITY_PROTOCOL,
             runtime_version: env!("CARGO_PKG_VERSION").into(),
             module_path: "fixture-runtime.dll".into(),
@@ -139,13 +142,18 @@ fn runtime_without_with_token_boundary_cannot_be_accepted() {
             config_complete: true,
             hooks: [
                 ("time", 8), ("geo", 2), ("locale", 14), ("language", 6),
-                ("registry", 7), ("dns", 2), ("process", 3),
+                ("registry", 7), ("dns", 2), ("process", process_hooks),
                 ("network_policy", 1),
             ].into_iter().map(|(name, count)| (name.into(), count)).collect(),
         },
         module_sha256: "fixture".into(),
         config_sha256: "fixture".into(),
-    };
+    }
+}
+
+#[test]
+fn runtime_without_with_token_boundary_cannot_be_accepted() {
+    let mut observed = observed_runtime(1, 1, 3);
     let rejected = SessionTable::validate_observation(&observed).unwrap_err();
     assert!(rejected
         .to_string()
@@ -360,6 +368,33 @@ fn register_and_bind_round_trip() {
         parent_pid: 1,
     };
     assert_eq!(round_trip(&bind), bind);
+}
+
+#[test]
+fn short_lived_children_keep_only_recent_session_events() {
+    let mut table = SessionTable::new();
+    table.bind_pid(1, "p");
+    for child_pid in 2..=10_001 {
+        table.handle(&IpcMessage::ProcessCreated {
+            pid: 1,
+            child_pid,
+            image: "child.exe".into(),
+        });
+        table.handle(&IpcMessage::Hello {
+            pid: child_pid,
+            instance_id: "instance".into(),
+        });
+        table.handle(&IpcMessage::ProcessExited {
+            pid: child_pid,
+            exit_code: 0,
+        });
+    }
+    assert_eq!(table.live_pids("p"), [1]);
+    assert_eq!(table.events.len(), 256);
+    assert!(matches!(
+        table.events.back(),
+        Some(IpcMessage::ProcessExited { pid: 10_001, .. })
+    ));
 }
 
 #[test]
